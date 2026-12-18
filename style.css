@@ -1,0 +1,58 @@
+window.trio {
+    background: #f4f6f7;
+    color: #182b32;
+    font-family: "Adwaita Sans", "Noto Sans CJK SC", sans-serif;
+    font-size: 14px;
+}
+.trio button {
+    border: 0;
+    box-shadow: none;
+    text-shadow: none;
+    -gtk-icon-shadow: none;
+    background: transparent;
+    color: #47616a;
+    border-radius: 8px;
+    min-width: 24px;
+    min-height: 24px;
+    padding: 4px;
+}
+.trio button:hover { background: #e6efef; color: #065e59; }
+.trio button:active { background: #d6e7e5; }
+.trio button:focus-visible { outline: 2px solid #15897d; outline-offset: 1px; }
+.trio button:disabled { color: #9aadb1; }
+.trio button.close:hover { background: #f3e1de; color: #9c392e; }
+.trio .body { padding: 0 16px 16px; }
+.trio .header { padding: 12px 15px 12px 18px; }
+.trio .title { font-size: 17px; font-weight: 750; letter-spacing: -.25px; }
+.trio .quiet { color: #586e77; font-size: 13px; }
+.trio .hero { background-color: #fff; border: 1px solid #cfdbdf; border-radius: 14px; padding: 11px 14px 13px; }
+.trio .hero:focus-within { border-color: #53a89d; box-shadow: 0 0 0 1px alpha(#53a89d, .18); }
+.trio .language button { background: #e5f3f0; padding: 3px 10px; color: #085f57; font-weight: 650; }
+.trio .language button:hover { background: #d3ede7; }
+.trio .language arrow { margin-left: 6px; }
+.trio popover contents { padding: 5px; background: #fff; border: 1px solid #d5dfdf; }
+.trio popover button { background: transparent; color: #213941; font-weight: 500; padding: 5px 12px; }
+.trio popover button:hover { background: #e3f2ee; }
+.trio .action { background: #086b61; color: white; font-weight: 700; padding: 5px 15px; border-radius: 9px; }
+.trio .action:hover { background: #075851; color: white; }
+.trio .action:disabled { background: #e3ecec; color: #718789; }
+.trio .editor, .trio .editor text { background: transparent; color: #142b32; caret-color: #086b61; }
+.trio .editor, .trio .translation, .trio .placeholder { font-size: 20px; font-weight: 450; }
+.trio .ja { font-family: "Adwaita Sans", "Noto Sans CJK JP", sans-serif; }
+.trio .zh-CN { font-family: "Adwaita Sans", "Noto Sans CJK SC", sans-serif; }
+.trio .placeholder { color: #839399; font-size: 17px; padding-top: 2px; }
+.trio .results { background: white; border: 1px solid #dce4e6; border-radius: 14px; }
+.trio .result { padding: 12px 15px 15px; }
+.trio .name { font-size: 14px; font-weight: 700; color: #34515a; }
+.trio .symbol { background: #e2f2ef; color: #0c675b; min-width: 26px; min-height: 26px; border-radius: 7px; font-weight: 700; }
+.trio .symbol.ja { background: #f8e8e1; color: #9b4933; }
+.trio .symbol.zh-CN { background: #eceafa; color: #5e5099; }
+.trio .reading { color: #516a75; font-size: 15px; }
+.trio .divider { background-color: #e1e8eb; margin: 0 15px; min-height: 1px; }
+.trio .alert { color: #a13e23; font-size: 13px; }
+.trio .success { color: #066b60; font-size: 13px; }
+.trio selection { color: #123f3b; background: #ade1d7; }
+.trio button.speaker { color: #086b61; }
+.trio button.speaker:disabled { color: #9aadb1; }
+.trio button.speaker.loading { color: #086b61; background: #d8efea; }
+.trio button.speaker.playing { color: white; background: #086b61; }

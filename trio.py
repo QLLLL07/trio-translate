@@ -1,0 +1,608 @@
+#!/usr/bin/python3
+"""Keyboard-driven GTK 4 translator for a Wayland desktop."""
+
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+import sys
+
+import gi
+gi.require_version("Gtk", "4.0")
+gi.require_version("GdkWayland", "4.0")
+from gi.repository import Gtk, Gdk, GdkWayland, GLib, Gio, Pango  # noqa: E402
+
+from capture import CaptureError, grab_region, recognize
+from speech import Speaker
+from translator import (LANGUAGES, LIMIT, MEMORY, TranslationError, han_hint,
+                        settings, source_hint, targets, translate)
+
+ROOT = Path(__file__).resolve().parent
+APP_ID = "local.trio.Translate"
+SYMBOLS = {"en": "A", "ja": "あ", "zh-CN": "汉"}
+NAMES = {**LANGUAGES, "zh-CN": "Simplified Chinese"}
+KEY_ENTER = (Gdk.KEY_Return, Gdk.KEY_KP_Enter, Gdk.KEY_ISO_Enter)
+SPEAK_KEYS = (Gdk.KEY_F1, Gdk.KEY_F2, Gdk.KEY_F3)
+
+
+def column(spacing=0, style=None):
+    return Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=spacing,
+                   css_classes=[style] if style else [])
+
+
+def label(text="", style=None, *, multiline=False):
+    widget = Gtk.Label(label=text, xalign=0, hexpand=True)
+    if style:
+        widget.add_css_class(style)
+    if multiline:
+        widget.set_wrap(True)
+        widget.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        widget.set_max_width_chars(1)  # Natural width must not grow with a long paste.
+        widget.set_selectable(True)
+        widget.set_focusable(False)
+    return widget
+
+
+def icon_button(icon, hint, callback):
+    button = Gtk.Button(icon_name=icon + "-symbolic", tooltip_text=hint, focus_on_click=False)
+    button.connect("clicked", lambda _button: callback())
+    return button
+
+
+def speaker_button(window, index):
+    target = "input" if index == 0 else f"result {index}"
+    button = icon_button("audio-volume-high", f"Listen to {target} (F{index + 1})",
+                         lambda: window.listen(index))
+    button.add_css_class("speaker")
+    return button
+
+
+def scroll(child, minimum, maximum):
+    pane = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER,
+                              vscrollbar_policy=Gtk.PolicyType.AUTOMATIC,
+                              min_content_height=minimum, max_content_height=maximum,
+                              propagate_natural_height=True)
+    pane.set_child(child)
+    return pane
+
+
+def fit_lines(pane, lines):
+    """Give wrapped text its measured height up to the scroll limit."""
+    width = pane.get_width() or 516
+    height = lines.measure(Gtk.Orientation.VERTICAL, width)[1]
+    maximum = pane.get_max_content_height()
+    policy = Gtk.PolicyType.AUTOMATIC if height > maximum else Gtk.PolicyType.EXTERNAL
+    pane.set_policy(Gtk.PolicyType.NEVER, policy)
+    pane.set_min_content_height(min(height, maximum))
+    pane.get_vadjustment().set_value(0)
+
+
+def set_script(widget, code):
+    for language in LANGUAGES:
+        widget.remove_css_class(language)
+    if code in LANGUAGES:
+        widget.add_css_class(code)
+
+
+class Result:
+    def __init__(self, window, index):
+        self.window = window
+        self.widget = column(4, "result")
+        heading = Gtk.Box(spacing=8)
+        self.symbol = Gtk.Label(css_classes=["symbol"], valign=Gtk.Align.CENTER)
+        self.name = label(style="name")
+        self.listen = speaker_button(window, index)
+        self.reverse = icon_button("go-up", f"Use as input (Alt+{index})", self.use)
+        self.copy = icon_button("edit-copy", f"Copy translation (Ctrl+{index})", self.copy_text)
+        for item in self.symbol, self.name, self.listen, self.reverse, self.copy:
+            heading.append(item)
+        self.widget.append(heading)
+        lines = self.lines = column(4)
+        self.text = label(style="translation", multiline=True)
+        self.reading = label(style="reading", multiline=True)
+        lines.append(self.text)
+        lines.append(self.reading)
+        self.scroll = scroll(lines, 34, 156)
+        self.widget.append(self.scroll)
+        self.value = None
+
+    def prepare(self, code):
+        self.value = None
+        self.name.set_label(NAMES.get(code, "Translation"))
+        self.symbol.set_label(SYMBOLS.get(code, "…"))
+        set_script(self.symbol, code)
+        set_script(self.text, code)
+        set_script(self.reading, code)
+        self.text.set_label("Translating…")
+        self.text.add_css_class("quiet")
+        self.reading.set_label("")
+        self.reading.set_visible(False)
+        self.copy.set_sensitive(False)
+        self.listen.set_sensitive(False)
+        self.reverse.set_sensitive(False)
+        self.scroll.set_min_content_height(55)
+
+    def show(self, result):
+        self.value = result
+        self.text.remove_css_class("quiet")
+        self.text.set_label(result.text)
+        self.reading.set_label(result.reading)
+        self.reading.set_visible(bool(result.reading and result.reading != result.text))
+        fit_lines(self.scroll, self.lines)
+        self.copy.set_sensitive(True)
+        self.listen.set_sensitive(True)
+        self.reverse.set_sensitive(True)
+
+    def copy_text(self):
+        if self.value:
+            self.window.get_clipboard().set(self.value.text)
+            self.window.notice(f"Copied {LANGUAGES[self.value.target]} translation")
+
+    def use(self):
+        if self.value:
+            self.window.source = self.value.target
+            self.window.fill(self.value.text, submit=True)
+
+
+class Window(Gtk.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="Trio Translate", decorated=False,
+                         default_width=580, resizable=False, css_classes=["trio"])
+        self.source = "auto"
+        self.detected = "auto"
+        self.picking = False
+        self.speaker = Speaker(self.voice_changed)
+        self.revision = 0
+        self.read_id = 0
+        self.preedit = ""
+        self.waiting = False
+        self.pending = []
+        self.notice_id = 0
+        self.workers = ThreadPoolExecutor(max_workers=3, thread_name_prefix="translator")
+        layout = column()
+        self.set_child(layout)
+
+        handle = Gtk.WindowHandle()
+        header = Gtk.Box(spacing=10, css_classes=["header"])
+        logo = Gtk.Image.new_from_file(str(ROOT / "trio.svg"))
+        logo.set_pixel_size(29)
+        header.append(logo)
+        header.append(label("Trio Translate", "title"))
+        self.spinner = Gtk.Spinner()
+        header.append(self.spinner)
+        self.provider = Gtk.Label(label="Google Translate", css_classes=["quiet"],
+                                  tooltip_text="Auto uses MyMemory if Google limits requests. "
+                                               "Set a fixed provider in settings.toml.")
+        header.append(self.provider)
+        close = icon_button("window-close", "Close (Esc)", self.close)
+        close.add_css_class("close")
+        header.append(close)
+        handle.set_child(header)
+        layout.append(handle)
+
+        body = column(12, "body")
+        layout.append(body)
+        hero = column(9, "hero")
+        body.append(hero)
+        tools = Gtk.Box(spacing=4)
+        self.language = Gtk.MenuButton(always_show_arrow=True, css_classes=["language"],
+                                      tooltip_text="Choose the source language (Alt+L)")
+        choices = column(2)
+        for code, name in [("auto", "Detect automatically"), ("en", "English"),
+                           ("ja", "Japanese  日本語"), ("zh-CN", "Chinese  简体中文")]:
+            choice = Gtk.Button(child=label(name))
+            choice.connect("clicked", lambda _button, lang=code: self.choose(lang))
+            choices.append(choice)
+        self.language.set_popover(Gtk.Popover(child=choices, has_arrow=False))
+        self.language.get_popover().connect("closed", lambda *_: GLib.idle_add(self.focus_editor))
+        tools.append(self.language)
+        tools.append(Gtk.Box(hexpand=True))
+        self.input_speaker = speaker_button(self, 0)
+        tools.append(self.input_speaker)
+        tools.append(icon_button("camera-photo", "Translate a screen region (Super+Shift+S)",
+                                 self.capture))
+        tools.append(icon_button("edit-paste", "Replace input with clipboard text", self.paste))
+        self.clear_button = icon_button("edit-clear", "Clear input (Ctrl+L)", self.clear)
+        tools.append(self.clear_button)
+        hero.append(tools)
+
+        self.editor = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR, accepts_tab=False,
+                                   css_classes=["editor"], pixels_below_lines=2)
+        self.buffer = self.editor.get_buffer()
+        self.editor.connect("preedit-changed", self.on_preedit)
+        self.input_pane = scroll(self.editor, 50, 105)
+        overlay = Gtk.Overlay(child=self.input_pane)
+        self.placeholder = label("Type or paste text here…", "placeholder")
+        self.placeholder.set_can_target(False)
+        self.placeholder.set_valign(Gtk.Align.START)
+        overlay.add_overlay(self.placeholder)
+        hero.append(overlay)
+        self.pronunciation = label(style="reading", multiline=True)
+        self.pronunciation_box = scroll(self.pronunciation, 22, 62)
+        hero.append(self.pronunciation_box)
+        actions = Gtk.Box(spacing=8)
+        self.note = label(style="quiet")
+        self.note.set_wrap(True)
+        self.note.set_max_width_chars(38)
+        actions.append(self.note)
+        self.submit = Gtk.Button(label="Translate  ↵", css_classes=["action"], focus_on_click=False)
+        self.submit.connect("clicked", lambda *_: self.start())
+        actions.append(self.submit)
+        hero.append(actions)
+
+        self.results = column(0, "results")
+        self.rows = [Result(self, 1), Result(self, 2)]
+        self.speakers = [self.input_speaker, *(row.listen for row in self.rows)]
+        self.results.append(self.rows[0].widget)
+        self.results.append(Gtk.Separator(css_classes=["divider"]))
+        self.results.append(self.rows[1].widget)
+        body.append(self.results)
+
+        keys = Gtk.EventControllerKey()
+        keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        keys.connect("key-pressed", self.on_key)
+        self.add_controller(keys)
+        self.buffer.connect("changed", self.edited)
+        self.connect("close-request", self.dismiss)
+        self.connect_after("map", self.identify_surface)
+        self.connect("notify::is-active", self.activated)
+        self.get_clipboard().connect("changed", self.ownership_changed)
+        self.edited()
+
+    def identify_surface(self, *_):
+        surface = self.get_surface()
+        if isinstance(surface, GdkWayland.WaylandToplevel):
+            surface.set_application_id(APP_ID)
+
+    def text(self):
+        return self.buffer.get_text(*self.buffer.get_bounds(), False).strip()
+
+    def open(self, selection):
+        if self.picking:
+            return
+        self.clear()
+        try:
+            self.provider.set_label(settings().service())
+        except TranslationError as error:
+            self.notice(str(error), "alert")
+        self.waiting = selection
+        self.present()
+        self.editor.grab_focus()
+        self.activated()
+
+    def activated(self, *_):
+        # Wayland delivers the primary selection only to the focused surface.
+        if self.waiting and self.is_active():
+            self.waiting = False
+            GLib.timeout_add(65, self.read_selection, self.read_id)
+
+    def read_selection(self, read_id):
+        if read_id == self.read_id and self.is_active():
+            self.read_from(self.get_display().get_primary_clipboard(), True)
+        return GLib.SOURCE_REMOVE
+
+    def paste(self):
+        self.read_from(self.get_clipboard(), False)
+
+    def capture(self):
+        if self.picking:
+            return
+        self.picking = True
+        self.speaker.stop()
+        self.waiting = False
+        self.read_id += 1
+        restore = self.get_visible()
+        self.set_visible(False)
+        # Keep the current input intact until the user completes the selection.
+        job = self.workers.submit(grab_region)
+        job.add_done_callback(lambda done: GLib.idle_add(self.grabbed, restore, done))
+
+    def grabbed(self, restore, job):
+        self.picking = False
+        try:
+            png = job.result()
+        except CaptureError as error:
+            self.present()
+            self.notice(str(error), "alert")
+            return GLib.SOURCE_REMOVE
+        if png is None:
+            if restore:
+                self.present()
+                self.editor.grab_focus()
+            elif not self.get_clipboard().is_local():
+                self.get_application().quit()
+            return GLib.SOURCE_REMOVE
+        self.open(False)
+        self.spinner.start()
+        self.notice("Reading text on this device…", "quiet")
+        request = self.read_id
+        work = self.workers.submit(recognize, png)
+        work.add_done_callback(lambda done: GLib.idle_add(self.recognized, request, done))
+        return GLib.SOURCE_REMOVE
+
+    def recognized(self, request, job):
+        if request != self.read_id or not self.get_visible():
+            return GLib.SOURCE_REMOVE
+        self.spinner.stop()
+        try:
+            self.fill(job.result(), submit=True)
+        except CaptureError as error:
+            self.notice(str(error), "alert")
+        return GLib.SOURCE_REMOVE
+
+    def listen(self, index):
+        if not self.speakers[index].get_sensitive():
+            return
+        if index == 0:
+            bounds = self.buffer.get_selection_bounds() or self.buffer.get_bounds()
+            text = self.buffer.get_text(*bounds, False).strip()
+            language = self.detected
+            if language == "auto":
+                language = source_hint(self.text())
+                if language == "auto":
+                    language = han_hint(self.text())
+        else:
+            row = self.rows[index - 1]
+            language = row.value.target
+            text = row.value.text
+            selected, start, end = row.text.get_selection_bounds()
+            if selected:
+                text = text[start:end].strip()
+        self.speaker.toggle(index, language, text)
+
+    def voice_changed(self, active, state, error):
+        for i, button in enumerate(self.speakers):
+            button.remove_css_class("loading")
+            button.remove_css_class("playing")
+            if active == i:
+                button.add_css_class(state)
+                button.set_icon_name("media-playback-stop-symbolic")
+                button.set_tooltip_text(f"Stop pronunciation (F{i + 1})")
+            else:
+                button.set_icon_name("audio-volume-high-symbolic")
+                target = "input" if i == 0 else f"result {i}"
+                button.set_tooltip_text(f"Listen to {target} (F{i + 1})")
+        if error:
+            self.notice(error, "alert")
+
+    def read_from(self, clipboard, automatic):
+        self.read_id += 1
+        request = self.read_id
+
+        def ready(clip, task):
+            try:
+                raw = clip.read_text_finish(task)
+            except GLib.Error:
+                raw = None
+            if request != self.read_id or not self.get_visible():
+                return  # The user already started typing or dismissed the window.
+            if raw and raw.strip():
+                self.fill(raw.strip(), submit=automatic)
+            elif not automatic:
+                self.notice("No text on the clipboard.", "alert")
+
+        clipboard.read_text_async(None, ready)
+
+    def dismiss(self, *_):
+        self.set_visible(False)
+        self.clear()
+        # On Wayland the owner has to remain alive to serve a subsequent paste.
+        if not self.get_clipboard().is_local():
+            self.get_application().quit()
+        return True
+
+    def ownership_changed(self, clipboard):
+        if not self.picking and not self.get_visible() and not clipboard.is_local():
+            self.get_application().quit()
+
+    def on_preedit(self, _view, text):
+        self.preedit = text
+        if text:
+            self.waiting = False
+            self.read_id += 1
+        self.placeholder.set_visible(not text and self.buffer.get_char_count() == 0)
+
+    def on_key(self, _keys, key, _keycode, state):
+        if self.preedit or self.language.get_active():
+            return False
+        mods = state & Gtk.accelerator_get_default_mod_mask()
+        if key == Gdk.KEY_Escape:
+            self.close()
+        elif not mods and key in SPEAK_KEYS:
+            self.listen(SPEAK_KEYS.index(key))
+        elif key in KEY_ENTER and (mods == Gdk.ModifierType.CONTROL_MASK or
+                                    (not mods and self.editor.has_focus())):
+            self.start()
+        elif mods == Gdk.ModifierType.ALT_MASK and key == Gdk.KEY_l:
+            self.language.popup()
+        elif mods == Gdk.ModifierType.CONTROL_MASK and key == Gdk.KEY_l:
+            self.clear()
+        elif mods in (Gdk.ModifierType.CONTROL_MASK, Gdk.ModifierType.ALT_MASK) and key in (Gdk.KEY_1, Gdk.KEY_2):
+            row = self.rows[key - Gdk.KEY_1]
+            if mods == Gdk.ModifierType.CONTROL_MASK:
+                row.copy_text()
+            else:
+                row.use()
+        else:
+            return False
+        return True
+
+    def focus_editor(self):
+        if self.get_visible():
+            self.editor.grab_focus()
+        return GLib.SOURCE_REMOVE
+
+    def choose(self, code):
+        self.language.popdown()
+        self.source = code
+        self.edited()
+        self.editor.grab_focus()
+        if self.text():
+            self.start()
+
+    def clear(self):
+        self.source = "auto"
+        self.fill("")
+
+    def fill(self, text, submit=False):
+        self.buffer.set_text(text)
+        self.buffer.place_cursor(self.buffer.get_end_iter())
+        self.input_pane.get_vadjustment().set_value(0)
+        self.editor.grab_focus()
+        if not text:
+            self.edited()
+        if submit:
+            self.start()
+
+    def update_source(self, code):
+        self.detected = code
+        auto = self.source == "auto"
+        name = "Detect language" if code == "auto" else ("Auto · " if auto else "") + LANGUAGES[code]
+        self.language.set_label(name)
+        set_script(self.editor, code)
+        set_script(self.pronunciation, code)
+
+    def notice(self, text, style="success"):
+        if self.notice_id:
+            GLib.source_remove(self.notice_id)
+            self.notice_id = 0
+        self.note.set_css_classes([style])
+        self.note.set_label(text)
+        if style == "success":
+            def reset():
+                self.notice_id = 0
+                self.hint()
+                return GLib.SOURCE_REMOVE
+            self.notice_id = GLib.timeout_add(1800, reset)
+
+    def hint(self):
+        if self.source == "auto" and source_hint(self.text()) == "auto":
+            self.notice("Shared characters? Choose the source above.", "quiet")
+        elif self.results.get_visible() and all(row.value for row in self.rows):
+            self.notice("Alt+1 or Alt+2 to translate a result", "quiet")
+        else:
+            self.notice("Shift+Enter for a new line", "quiet")
+
+    def cancel(self):
+        self.speaker.reset()
+        self.revision += 1
+        for job in self.pending:
+            job.cancel()
+        self.pending = []
+        self.spinner.stop()
+        self.results.set_visible(False)
+        for row in self.rows:
+            row.prepare(None)
+        self.pronunciation.set_label("")
+        self.pronunciation_box.set_visible(False)
+
+    def edited(self, *_):
+        self.waiting = False
+        self.read_id += 1
+        self.cancel()
+        text = self.text()
+        self.update_source(self.source)
+        self.placeholder.set_visible(self.buffer.get_char_count() == 0 and not self.preedit)
+        self.clear_button.set_sensitive(bool(self.buffer.get_char_count()))
+        self.submit.set_sensitive(0 < len(text) <= LIMIT)
+        self.input_speaker.set_sensitive(bool(text))
+        if len(text) > LIMIT:
+            self.notice(f"{len(text):,} characters. Shorten to {LIMIT:,} or fewer.", "alert")
+        else:
+            self.hint()
+
+    def start(self):
+        if not self.submit.get_sensitive():
+            return
+        self.cancel()
+        self.hint()
+        try:
+            self.config = settings()
+            self.provider.set_label(self.config.service())
+        except TranslationError as error:
+            self.notice(str(error), "alert")
+            return
+        text = self.text()
+        source = source_hint(text) if self.source == "auto" else self.source
+        if source == "auto" and self.config.service() == MEMORY:
+            source = han_hint(text)
+        self.update_source(source)
+        self.submit.set_sensitive(False)
+        self.spinner.start()
+        self.results.set_visible(True)
+        if source == "auto":
+            # Both possible sources need English. Use its response to decide
+            # whether the second target should be Japanese or Chinese.
+            self.request(0, source, "en")
+        else:
+            for index, target in enumerate(targets(source)):
+                self.request(index, source, target)
+
+    def request(self, index, source, target):
+        self.rows[index].prepare(target)
+        revision = self.revision
+        job = self.workers.submit(translate, self.text(), source, target, self.config)
+        self.pending.append(job)
+        job.add_done_callback(
+            lambda future: GLib.idle_add(self.finish, revision, index, source, future)
+        )
+
+    def finish(self, revision, index, source, job):
+        if revision != self.revision:
+            return GLib.SOURCE_REMOVE
+        self.pending.remove(job)
+        try:
+            result = job.result()
+        except TranslationError as error:
+            self.rows[index].text.set_label("Unavailable")
+            self.notice(str(error), "alert")
+            if source == "auto":
+                self.results.set_visible(False)
+        else:
+            self.rows[index].show(result)
+            services = dict.fromkeys(row.value.provider for row in self.rows if row.value)
+            self.provider.set_label(" + ".join(services))
+            if result.source_reading and result.source_reading != self.text():
+                self.pronunciation.set_label(result.source_reading)
+                self.pronunciation_box.set_visible(True)
+                fit_lines(self.pronunciation_box, self.pronunciation)
+            if source == "auto":
+                self.update_source(result.source)
+                self.request(1, result.source, targets(result.source)[1])
+        if not self.pending:
+            self.spinner.stop()
+            self.submit.set_sensitive(True)
+            if all(row.value for row in self.rows):
+                self.hint()
+            elif not any(row.value for row in self.rows):
+                self.results.set_visible(False)
+        return GLib.SOURCE_REMOVE
+
+
+class Application(Gtk.Application):
+    def __init__(self):
+        # An older hidden instance may still be serving a copy to the clipboard.
+        # Keep the Wayland app ID stable while versioning the command channel.
+        super().__init__(application_id=APP_ID + ".v2", flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+        self.window = None
+
+    def do_startup(self):
+        Gtk.Application.do_startup(self)
+        css = Gtk.CssProvider()
+        css.load_from_path(str(ROOT / "style.css"))
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+
+    def do_command_line(self, command):
+        if self.window is None:
+            self.window = Window(self)
+        args = command.get_arguments()
+        if "--screen" in args:
+            self.window.capture()
+        else:
+            self.window.open("--selection" in args)
+        return 0
+
+
+if __name__ == "__main__":
+    GLib.set_application_name("Trio Translate")
+    raise SystemExit(Application().run(sys.argv))

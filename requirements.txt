@@ -1,0 +1,7 @@
+pykakasi==2.3.0
+pypinyin==0.55.0
+ipadic==1.0.0
+fugashi==1.5.2
+edge-tts==7.4.2
+rapidocr==3.10.1
+onnxruntime==1.32.0

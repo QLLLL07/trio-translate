@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+root=$(dirname "$(readlink -f "$0")")
+python="$root/.venv/bin/python"
+if [ ! -x "$python" ]; then
+    python=/usr/bin/python3
+fi
+exec "$python" "$root/trio.py" "$@"
